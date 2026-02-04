@@ -27,6 +27,7 @@
 #include "imgui_impl_win32.h"
 #include "imgui_impl_dx11.h"
 #include "implot.h"
+#include <cmath> // for fmod
 
 // Link against necessary libraries
 #pragma comment(lib, "d3d11.lib")
@@ -53,7 +54,10 @@ struct InputSample {
     HRESULT  LastHResult;        // Result of GetCurrentReading
     uint32_t LastInputKind;      // Kind of input reading
 };
-
+struct History {
+    uint64_t time;
+    uint64_t Seq;
+};
 struct SharedData {
     std::array<InputSample, RING_BUFFER_SIZE> buffer;
     std::atomic<size_t> writeIndex{0};
@@ -68,6 +72,57 @@ std::atomic<bool> g_AppRunning{true};
 // -----------------------------------------------------------------------------
 // HELPER FUNCTIONS
 // -----------------------------------------------------------------------------
+
+struct RateEstimate {
+    double RateHz;
+    uint64_t QuantizationUs;
+    double ConfidencePercent;
+};
+
+// Grid search for quantization interval (e.g., 1000Hz -> 1000us, 8000Hz -> 125us)
+RateEstimate EstimatePollingRate(const std::vector<History>& timestampsUs) {
+    if (timestampsUs.size() < 2) return { 0.0, 0, 0.0 };
+
+    const uint64_t candidates[] = { 8000, 4000, 2000, 1500, 1000, 500, 250, 125, 100 };
+    uint64_t bestQuant = 0;
+    double minRelError = 1.0e9;
+
+    for (uint64_t cand : candidates) {
+        double totalError = 0;
+        int count = 0;
+        for (size_t i = 1; i < timestampsUs.size(); ++i) {
+            uint64_t delta = timestampsUs[i].time - timestampsUs[i-1].time;
+            if (delta == 0) continue;
+            
+            // Calculate distance to nearest multiple of candidate
+            // e.g., Delta 1001, Cand 1000 -> Remainder 1 -> Dist 1
+            // e.g., Delta 1999, Cand 1000 -> Remainder 999 -> Dist 1
+            
+            uint64_t remainder = delta % cand;
+            uint64_t dist = (remainder > cand / 2) ? (cand - remainder) : remainder;
+            totalError += (double)dist;
+            count++;
+        }
+        
+        if (count > 0) {
+            double avgError = totalError / count;
+            double relError = avgError / (double)cand;
+            
+            if (relError < minRelError) {
+                minRelError = relError;
+                bestQuant = cand;
+            }
+        }
+    }
+    
+    // Calculate implied Rate
+    double impliedRate = (bestQuant > 0) ? (1000000.0 / (double)bestQuant) : 0.0;
+    double confidence = (1.0 - minRelError) * 100.0;
+    if (confidence < 0) confidence = 0;
+    
+    return { impliedRate, bestQuant, confidence };
+}
+
 
 // High Resolution Sleep using Waitable Timer
 void MicroSleep(HANDLE timer, int us) {
@@ -139,6 +194,7 @@ void InputProbeThread() {
         // LARGE_INTEGER currentQpc;
         // QueryPerformanceCounter(&currentQpc);
         uint64_t currentTimestamp = gameInput->GetCurrentTimestamp();
+        uint64_t inputTimestamp = 0;
 
         // Poll GameInput
         IGameInputReading* reading = nullptr;
@@ -154,6 +210,7 @@ void InputProbeThread() {
         if (SUCCEEDED(hr) && reading) {
             kind = reading->GetInputKind();
             readingTimestamp = reading->GetTimestamp();
+            inputTimestamp = gameInput->GetCurrentTimestamp();
 
             // Generate Virtual Sequence based on Timestamp change
             static uint64_t lastReadingTimestamp = 0;
@@ -189,7 +246,7 @@ void InputProbeThread() {
 
         // Write to Shared Ring Buffer
         size_t idx = g_SharedData.writeIndex.load(std::memory_order_relaxed);
-        g_SharedData.buffer[idx].Timestamp = currentTimestamp;
+        g_SharedData.buffer[idx].Timestamp = inputTimestamp;
         g_SharedData.buffer[idx].DeltaMicroseconds = deltaUs;
         g_SharedData.buffer[idx].SequenceNumber = currentSequence;
         g_SharedData.buffer[idx].DeviceTimestamp = readingTimestamp;
@@ -226,11 +283,13 @@ void InputProbeThread() {
             // Just aggressive spin for <1ms tasks
             
             // Yield CPU to Hyperthread sibling (prevents starvation of other logic on same core)
-            YieldProcessor(); 
+            // YieldProcessor(); 
             
             QueryPerformanceCounter(&frameTime);
         }
     }
+
+    
 
     // Cleanup
     if (gameInput) gameInput->Release();
@@ -309,14 +368,13 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
     uint32_t lastScanCode = 0;
     
     // Polling Rate Estimation History
-    struct RatePoint { double Time; uint64_t Seq; uint64_t DeviceTime; };
-    std::vector<RatePoint> rateHistory;
-    double estimatedPollingRate = 0.0;
-    uint64_t estimatedQuantizationUs = 0;
-    double minRelError = 0.0;     // For Confidence Display
 
-    double lastCurrentTimestamp = 0;
-    double lastDeviceTimestamp = 0;
+    std::vector<History> historyDevice;
+    std::vector<History> historyPoll;
+    
+    // Stats for UI
+    RateEstimate estDevice = {0,0,0};
+    RateEstimate estPoll = {0,0,0};
 
     bool done = false;
     while (!done) {
@@ -349,83 +407,21 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
                 lastScanCode = s.PressedScanCode;
             }
             
-            // Collect data for Polling Rate Estimation (Only on sequence change/new events)
-            if (!rateHistory.empty()) {
-                if (s.SequenceNumber > rateHistory.back().Seq) {
-                    double timeSec = (double)s.DeviceTimestamp / 1000000.0;
-                    rateHistory.push_back({timeSec, s.SequenceNumber, s.DeviceTimestamp});
-                    if (s.DeviceTimestamp > lastDeviceTimestamp) {
-                        lastDeviceTimestamp = s.DeviceTimestamp;
-                    }
-                    
-                    if (s.Timestamp > lastCurrentTimestamp) {
-                        lastCurrentTimestamp = s.Timestamp;
-                    }
-                }
-            } else if (s.SequenceNumber > 0) {
-                double timeSec = (double)s.DeviceTimestamp / 1000000.0;
-                rateHistory.push_back({timeSec, s.SequenceNumber, s.DeviceTimestamp});
-                if (s.DeviceTimestamp > lastDeviceTimestamp) {
-                    lastDeviceTimestamp = s.DeviceTimestamp;
-                }
-                
-                if (s.Timestamp > lastCurrentTimestamp) {
-                    lastCurrentTimestamp = s.Timestamp;
-                }
-            }
+            // Collect data for Polling Rate Estimation
+            // Separate history for Device (Hardware) and Poll (Loop)
             
-            // Prune history (keep last 10000 points)
-            if (rateHistory.size() > 10000) {
-                rateHistory.erase(rateHistory.begin(), rateHistory.end() - 10000);
-            }
-            
-            // Calculate Regression (Sequence vs Time) - still useful if continuous
-            if (rateHistory.size() > 10) {
-                // Regression ...
-                double sumT = 0, sumSeq = 0, sumTSeq = 0, sumT2 = 0;
-                double n = (double)rateHistory.size();
-                double t0 = rateHistory.front().Time;
-                
-                for (const auto& p : rateHistory) {
-                    double t = p.Time - t0;
-                    sumT += t;
-                    sumSeq += (double)p.Seq;
-                    sumTSeq += t * (double)p.Seq;
-                    sumT2 += t * t;
-                }
-                double denominator = (n * sumT2 - sumT * sumT);
-                // only update if denominator is significant
-                if (std::abs(denominator) > 1e-9) estimatedPollingRate = (n * sumTSeq - sumT * sumSeq) / denominator;
-            
-                // Grid Search for Resolution Steps (Quantization)
-                // Candidates: 125Hz (8000us), 250Hz (4000us), 500Hz (2000us), 1000Hz (1000us), 2000Hz (500us), 4000Hz (250us), 8000Hz (125us)
-                const uint64_t candidates[] = { 8000, 4000, 2000, 1500, 1000, 500, 250, 125 };
-                estimatedQuantizationUs = 0;
-                minRelError = 1.0e9; // Minimize Relative Error
 
-                for (uint64_t cand : candidates) {
-                    double totalError = 0;
-                    int count = 0;
-                    for (size_t i = 1; i < rateHistory.size(); ++i) {
-                        uint64_t delta = rateHistory[i].DeviceTime - rateHistory[i-1].DeviceTime;
-                        if (delta == 0) continue;
-                        
-                        uint64_t remainder = delta % cand;
-                        uint64_t dist = (remainder > cand / 2) ? (cand - remainder) : remainder;
-                        totalError += (double)dist;
-                        count++;
-                    }
-                    
-                    if (count > 0) {
-                        double avgError = totalError / count;
-                        double relError = avgError / (double)cand;
-                        
-                        if (relError < minRelError) {
-                            minRelError = relError;
-                            estimatedQuantizationUs = cand;
-                        }
-                    }
-                }
+            if ((historyDevice.empty() && s.SequenceNumber > 0) || !historyDevice.empty() && s.SequenceNumber > historyDevice.back().Seq) {
+                 static LARGE_INTEGER qpcFreq = {};
+                 if (qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&qpcFreq);
+                 
+                 double pollTimeUs = (double)s.Timestamp / (double)qpcFreq.QuadPart * 1000000.0;
+                 
+                 historyDevice.push_back({s.DeviceTimestamp, s.SequenceNumber});
+                 historyPoll.push_back({s.Timestamp, s.SequenceNumber});
+                 
+                 if (historyDevice.size() > 2000) historyDevice.erase(historyDevice.begin());
+                 if (historyPoll.size() > 2000) historyPoll.erase(historyPoll.begin());
             }
 
             // Minimal stats calc window (e.g. last 1000 samples)
@@ -464,23 +460,26 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
             ImGui::Begin("Input Oscilloscope");
             
             ImGui::Text("Polling Rate Target: %d Hz (%.2f us)", TARGET_POLLING_RATE_HZ, (double)TARGET_SLEEP_US);
-            ImGui::Text("DeviceTimestamp - QPC Timestamp: %.2f us", (double)lastDeviceTimestamp - (double)lastCurrentTimestamp);
+
             ImGui::Text("Average Delta: %.2f us (%d Hz)", currentAvg, (int)(1000000.0 / currentAvg));
             ImGui::Text("Jitter (StdDev): %.2f us", currentStdDev);
             
-            if (estimatedPollingRate > 0) {
-                ImGui::TextColored({0,1,1,1}, "Estimated Polling Rate (Regr): %.1f Hz", estimatedPollingRate);
+            // Update Estimates (every frame or so)
+            auto estDevice = EstimatePollingRate(historyDevice);
+            auto estPoll = EstimatePollingRate(historyPoll);
+
+            if (estPoll.RateHz > 0) {
+                ImGui::TextColored({0,1,1,1}, "POLL RATE (Loop): %.1f Hz (%.0f us) | Conf: %.1f%%", 
+                    estPoll.RateHz, (double)estPoll.QuantizationUs, estPoll.ConfidencePercent);
             } else {
-                ImGui::Text("Estimated Polling Rate (Regr): -- Hz");
+                ImGui::Text("POLL RATE (Loop): --");
             }
-            
-            if (estimatedQuantizationUs > 0) {
-                 double quantRate = 1000000.0 / (double)estimatedQuantizationUs;
-                 double confidence = (1.0 - minRelError) * 100.0;
-                 if (confidence < 0) confidence = 0;
-                 ImGui::TextColored({1,1,0,1}, "Grid Quantization: %llu us (Implies %.1f Hz) | Confidence: %.1f%%", estimatedQuantizationUs, quantRate, confidence);
+
+            if (estDevice.RateHz > 0) {
+                ImGui::TextColored({1,1,0,1}, "DEVICE RATE (Hw): %.1f Hz (%.0f us) | Conf: %.1f%%", 
+                    estDevice.RateHz, (double)estDevice.QuantizationUs, estDevice.ConfidencePercent);
             } else {
-                 ImGui::Text("Grid Quantization: --");
+                ImGui::Text("DEVICE RATE (Hw): --");
             }
             // Debug: Show Min Error
             //  ImGui::TextDisabled("Debug: Best Rel Error %.4f%%", minRelError * 100.0);
@@ -488,9 +487,9 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
              const InputSample& latest = g_SharedData.buffer[(currentWriteIndex == 0 ? RING_BUFFER_SIZE : currentWriteIndex) - 1];
 
             ImGui::TextDisabled("Debug: HistSize %zu | LastSeq %llu | LastTime %.4f s", 
-                rateHistory.size(), 
-                rateHistory.empty() ? 0 : rateHistory.back().Seq,
-                rateHistory.empty() ? 0.0 : rateHistory.back().Time);
+                historyDevice.size(), 
+                historyDevice.empty() ? 0 : (uint64_t)historyDevice.back().Seq,
+                historyDevice.empty() ? 0.0 : historyDevice.back().time / 1000000.0);
             ImGui::TextDisabled("Debug: HR 0x%08X | Kind %u | ScanCode %u", 
                 latest.LastHResult, latest.LastInputKind, latest.PressedScanCode);
             ImGui::TextDisabled("Debug: Seq %llu | DevTime %llu | Time %.4f s",
